@@ -1,6 +1,8 @@
 name: Gerar Release
 
-# Como usar: aba Actions > "Gerar Release" > Run workflow.
+# Como usar:
+#  - Pela tag:  git tag v1.15.0 && git push origin v1.15.0   (a tag precisa ser v + versionName do app/build.gradle.kts)
+#  - Ou na aba Actions > "Gerar Release" > Run workflow.
 # O APK sai assinado pela chave fixa (Secrets KEYSTORE_BASE64 e KEYSTORE_PASSWORD), sem modo debug.
 
 on:
@@ -90,7 +92,16 @@ jobs:
         working-directory: ${{ steps.proj.outputs.dir }}
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-        run: gradle assembleRelease bundleRelease --no-daemon
+        run: |
+          # O servidor de dependências (Maven) às vezes responde "429 Too Many Requests".
+          # Se isso acontecer, espera um pouco e tenta de novo (o que já foi baixado fica guardado).
+          for i in 1 2 3 4; do
+            if gradle assembleRelease bundleRelease --no-daemon; then exit 0; fi
+            echo "::warning::Tentativa $i falhou. Esperando para tentar de novo..."
+            sleep $((i * 60))
+          done
+          echo "::error::A compilação falhou depois de 4 tentativas."
+          exit 1
 
       - name: Verificar assinatura e modo debug
         id: check
