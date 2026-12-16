@@ -1,0 +1,158 @@
+name: Gerar Release
+
+# Como usar:
+#  - Pela tag:  git tag v1.15.0 && git push origin v1.15.0   (a tag precisa ser v + versionName do app/build.gradle.kts)
+#  - Ou na aba Actions > "Gerar Release" > Run workflow.
+# O APK sai assinado pela chave fixa (Secrets KEYSTORE_BASE64 e KEYSTORE_PASSWORD), sem modo debug.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      publicar:
+        description: "Publicar como GitHub Release (desmarque para só gerar os arquivos em Artifacts)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Descompactar o zip do projeto (se o repositório tiver só o .zip)
+        run: |
+          if [ -z "$(find . -name settings.gradle.kts -not -path "./.git/*" | head -n 1)" ]; then
+            z=$(find . -iname "*.zip" -not -path "./.git/*" | head -n 1)
+            if [ -n "$z" ]; then
+              echo "Descompactando $z"
+              mkdir -p _projeto
+              unzip -q "$z" -d _projeto
+            fi
+          fi
+
+      - name: Localizar a pasta do projeto Android
+        id: proj
+        run: |
+          f=$(find . -name settings.gradle.kts -not -path "*/.git/*" | head -n 1)
+          if [ -z "$f" ]; then echo "settings.gradle.kts não encontrado no repositório"; exit 1; fi
+          d=$(dirname "$f")
+          echo "Projeto em: $d"
+          echo "dir=$d" >> "$GITHUB_OUTPUT"
+
+      - name: Ler a versão do app
+        id: ver
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: |
+          name=$(grep -E 'versionName' app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+          code=$(grep -E 'versionCode' app/build.gradle.kts | head -n 1 | sed -E 's/[^0-9]*([0-9]+).*/\1/')
+          if [ -z "$name" ] || [ -z "$code" ]; then echo "Não consegui ler versionName/versionCode"; exit 1; fi
+          echo "Versão $name (código $code)"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
+      - name: Conferir se a tag bate com a versão
+        if: github.ref_type == 'tag'
+        run: |
+          if [ "$GITHUB_REF_NAME" != "v${{ steps.ver.outputs.name }}" ]; then
+            echo "A tag $GITHUB_REF_NAME não bate com a versão do app (v${{ steps.ver.outputs.name }}). Ajuste a tag ou o versionName."
+            exit 1
+          fi
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Aceitar licenças do Android SDK
+        run: yes | sdkmanager --licenses > /dev/null || true
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+
+      - name: Preparar a chave de assinatura fixa (obrigatória no release)
+        env:
+          KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KS_B64" ] || [ -z "$KS_PASS" ]; then
+            echo "Faltam os Secrets KEYSTORE_BASE64 e/ou KEYSTORE_PASSWORD."
+            echo "Um release precisa da mesma chave fixa do debug (senão o login Google e a atualização por cima quebram)."
+            exit 1
+          fi
+          echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/dbzscore.jks"
+          echo "KEYSTORE_PATH=$RUNNER_TEMP/dbzscore.jks" >> "$GITHUB_ENV"
+
+      - name: Compilar APK e AAB de release
+        working-directory: ${{ steps.proj.outputs.dir }}
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          # O servidor de dependências (Maven) às vezes responde "429 Too Many Requests".
+          # Se isso acontecer, espera um pouco e tenta de novo (o que já foi baixado fica guardado).
+          for i in 1 2 3 4; do
+            if gradle assembleRelease bundleRelease --no-daemon; then exit 0; fi
+            echo "::warning::Tentativa $i falhou. Esperando para tentar de novo..."
+            sleep $((i * 60))
+          done
+          echo "::error::A compilação falhou depois de 4 tentativas."
+          exit 1
+
+      - name: Verificar assinatura e modo debug
+        id: check
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: |
+          apk=app/build/outputs/apk/release/app-release.apk
+          if [ ! -f "$apk" ]; then echo "APK de release não encontrado (ficou sem assinatura?)"; ls -R app/build/outputs/apk || true; exit 1; fi
+          sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools"
+          signer=$(find "$sdk" -name apksigner | sort | tail -n 1)
+          aapt=$(find "$sdk" -name aapt | sort | tail -n 1)
+          "$signer" verify --verbose --print-certs "$apk" | tee "$RUNNER_TEMP/cert.txt"
+          grep -i "Verified using v2 scheme (APK Signature Scheme v2): true" "$RUNNER_TEMP/cert.txt" > /dev/null || { echo "Assinatura v2 não confirmada"; exit 1; }
+          if "$aapt" dump badging "$apk" | grep -q "application-debuggable"; then echo "O APK ainda está debuggable"; exit 1; fi
+          echo "APK assinado e sem modo debug."
+          echo "sha1=$(grep -i 'SHA-1 digest' "$RUNNER_TEMP/cert.txt" | head -n 1 | sed 's/.*: //')" >> "$GITHUB_OUTPUT"
+
+      - name: Nomear os arquivos e gerar o SHA-256
+        id: files
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: |
+          v=${{ steps.ver.outputs.name }}
+          mkdir -p "$RUNNER_TEMP/out"
+          cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/out/DBZSCORE-v$v.apk"
+          cp app/build/outputs/bundle/release/app-release.aab "$RUNNER_TEMP/out/DBZSCORE-v$v.aab"
+          (cd "$RUNNER_TEMP/out" && sha256sum "DBZSCORE-v$v.apk" > "DBZSCORE-v$v.apk.sha256")
+          cat "$RUNNER_TEMP/out/DBZSCORE-v$v.apk.sha256"
+          echo "dir=$RUNNER_TEMP/out" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DBZSCORE-release
+          path: ${{ steps.files.outputs.dir }}/*
+
+      - name: Publicar o GitHub Release
+        if: github.ref_type == 'tag' || inputs.publicar
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=${{ steps.ver.outputs.name }}
+          out="${{ steps.files.outputs.dir }}"
+          sha=$(cut -d' ' -f1 "$out/DBZSCORE-v$v.apk.sha256")
+          cat > "$RUNNER_TEMP/notas.md" <<NOTAS
+          DBZSCORE **v$v** (código ${{ steps.ver.outputs.code }})
+
+          - Instale o \`DBZSCORE-v$v.apk\`. Ele é assinado pela mesma chave das versões anteriores, então atualiza por cima do app instalado.
+          - SHA-256 do APK: \`$sha\`
+          - SHA-1 da assinatura (o mesmo cadastrado no Google): \`${{ steps.check.outputs.sha1 }}\`
+          - O \`.aab\` é para a Google Play.
+          NOTAS
+          if gh release view "v$v" > /dev/null 2>&1; then
+            gh release upload "v$v" "$out"/* --clobber
+          else
+            gh release create "v$v" "$out"/* --target "$GITHUB_SHA" --title "DBZSCORE v$v" --notes-file "$RUNNER_TEMP/notas.md"
+          fi
